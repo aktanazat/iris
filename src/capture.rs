@@ -774,7 +774,32 @@ fn find_chrome() -> Option<PathBuf> {
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
     ];
-    CANDIDATES.iter().map(PathBuf::from).find(|p| p.exists())
+    let installed = || CANDIDATES.iter().map(PathBuf::from).find(|p| p.exists());
+    std::env::home_dir()
+        .and_then(|home| agents_browser(&home.join(AGENTS_BROWSERS)))
+        .or_else(installed)
+}
+
+/// Copies of Helium the browser harness keeps under a bundle id of their own.
+const AGENTS_BROWSERS: &str = ".local/share/browser-harness/helium/app";
+
+/// The newest copy in `copies`. While a capture runs from the installed Helium,
+/// macOS takes the two for one app: opening Helium brings up the capture's
+/// browser, windowless, instead of the user's own.
+fn agents_browser(copies: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(copies)
+        .ok()?
+        .filter_map(Result::ok)
+        // a copy still being made has a dotted name
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .map(|entry| {
+            entry
+                .path()
+                .join("Agents Browser.app/Contents/MacOS/Helium")
+        })
+        .filter_map(|binary| Some((binary.metadata().ok()?.modified().ok()?, binary)))
+        .max()
+        .map(|(_, binary)| binary)
 }
 
 /// Wait once, after scrolling. Asset and finite-animation waits share the same cap.
@@ -942,6 +967,28 @@ fn round_clip(bounds: &ElementBounds, padding: u32) -> Result<ClipRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_browser_is_a_finished_copy_or_none() {
+        let copies = std::env::temp_dir().join(format!("iris-copies-{}", std::process::id()));
+        let binary = |name: &str| {
+            copies
+                .join(name)
+                .join("Agents Browser.app/Contents/MacOS/Helium")
+        };
+        assert_eq!(agents_browser(&copies), None);
+
+        for name in [".making-1", "9f"] {
+            std::fs::create_dir_all(binary(name).parent().unwrap()).unwrap();
+            std::fs::write(binary(name), "").unwrap();
+        }
+        // an emptied copy is passed over
+        std::fs::create_dir_all(copies.join("0a")).unwrap();
+        let found = agents_browser(&copies);
+        std::fs::remove_dir_all(&copies).unwrap();
+
+        assert_eq!(found, Some(binary("9f")));
+    }
 
     #[test]
     fn profile_pids_match_the_whole_profile_argument() {
