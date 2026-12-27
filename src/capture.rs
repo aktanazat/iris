@@ -1,7 +1,8 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -320,12 +321,25 @@ struct ClipRect {
 pub struct Session {
     browser: Browser,
     handler: JoinHandle<()>,
+    // Present only when this Session spawned and owns the browser process.
     // Declared after Browser so fallback field-drop cleanup happens after
     // Chromiumoxide has stopped its child process.
-    profile_dir: ProfileDir,
+    profile_dir: Option<ProfileDir>,
+    /// True when connected to a shared warm browser via an isolated incognito context.
+    incognito_lease: bool,
     /// Browser's real UA with "HeadlessChrome" scrubbed, so sites don't serve degraded pages.
     user_agent: Option<String>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WarmDaemonState {
+    pub pid: u32,
+    pub ws_url: String,
+    pub chrome: Option<String>,
+    pub touched_ms: u64,
+}
+
+const WARM_IDLE_TTL: Duration = Duration::from_secs(90);
 
 struct CaptureTab {
     page: Page,
@@ -360,6 +374,76 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub fn default_warm_state_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("IRIS_WARM_STATE") {
+        return Some(PathBuf::from(override_path));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+        return Some(PathBuf::from(xdg).join("iris/warm.json"));
+    }
+    std::env::home_dir().map(|home| home.join(".local/state/iris/warm.json"))
+}
+
+fn read_warm_state(path: &Path) -> Option<WarmDaemonState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_warm_state(path: &Path, state: &WarmDaemonState) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let payload = serde_json::to_vec(state)?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&payload)?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn canonical_chrome_key(chrome: Option<&Path>) -> Option<String> {
+    chrome
+        .map(Path::to_path_buf)
+        .or_else(find_chrome)
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn spawn_handler(mut handler: chromiumoxide::Handler) -> JoinHandle<()> {
+    // Newer Chrome versions emit CDP messages chromiumoxide can't deserialize
+    // (Serde errors) — harmless, keep pumping. Transport errors mean the
+    // connection is gone, so stop.
+    tokio::spawn(async move {
+        while let Some(event) = handler.next().await {
+            match event {
+                Ok(_) | Err(CdpError::Serde(_)) => {}
+                Err(_) => break,
+            }
+        }
+    })
+}
+
 impl Session {
     pub async fn launch(chrome: Option<PathBuf>, viewport: Viewport) -> Result<Self> {
         let profile_dir = ProfileDir::unique();
@@ -372,20 +456,10 @@ impl Session {
         let config = config
             .build()
             .map_err(|e| anyhow!("{e}: set CHROME=/path/to/browser or pass --chrome"))?;
-        let (browser, mut handler) = Browser::launch(config)
+        let (browser, handler) = Browser::launch(config)
             .await
             .context("failed to launch Chrome (install a Chrome-family browser, set CHROME, or pass --chrome)")?;
-        // Newer Chrome versions emit CDP messages chromiumoxide can't deserialize
-        // (Serde errors) — harmless, keep pumping. Transport errors mean the
-        // connection is gone, so stop.
-        let handler = tokio::spawn(async move {
-            while let Some(event) = handler.next().await {
-                match event {
-                    Ok(_) | Err(CdpError::Serde(_)) => {}
-                    Err(_) => break,
-                }
-            }
-        });
+        let handler = spawn_handler(handler);
         let user_agent = browser
             .version()
             .await
@@ -394,9 +468,122 @@ impl Session {
         Ok(Self {
             browser,
             handler,
-            profile_dir,
+            profile_dir: Some(profile_dir),
+            incognito_lease: false,
             user_agent,
         })
+    }
+
+    pub fn websocket_address(&self) -> &str {
+        self.browser.websocket_address()
+    }
+
+    async fn connect_warm_ws(ws_url: &str) -> Result<Self> {
+        let (mut browser, handler) =
+            tokio::time::timeout(Duration::from_secs(2), Browser::connect(ws_url.to_owned()))
+                .await
+                .map_err(|_| anyhow!("timed out connecting to warm browser"))??;
+        let handler = spawn_handler(handler);
+        let version = tokio::time::timeout(Duration::from_secs(2), browser.version())
+            .await
+            .map_err(|_| anyhow!("timed out querying warm browser version"))??;
+        browser.start_incognito_context().await?;
+        Ok(Self {
+            browser,
+            handler,
+            profile_dir: None,
+            incognito_lease: true,
+            user_agent: Some(version.user_agent.replace("HeadlessChrome", "Chrome")),
+        })
+    }
+
+    /// Connects to a warm headless browser daemon in an isolated incognito context,
+    /// starting the 90s auto-expiring daemon if needed, and falling back to cold launch.
+    pub async fn connect_or_warm(chrome: Option<PathBuf>, viewport: Viewport) -> Result<Self> {
+        let Some(state_path) = default_warm_state_path() else {
+            return Self::launch(chrome, viewport).await;
+        };
+        match Self::connect_or_warm_at(&state_path, chrome.clone(), viewport).await {
+            Ok(session) => Ok(session),
+            Err(_) => Self::launch(chrome, viewport).await,
+        }
+    }
+
+    pub async fn connect_or_warm_at(
+        state_path: &Path,
+        chrome: Option<PathBuf>,
+        viewport: Viewport,
+    ) -> Result<Self> {
+        let wanted_chrome = canonical_chrome_key(chrome.as_deref());
+        if let Some(mut state) = read_warm_state(state_path)
+            && state.chrome == wanted_chrome
+            && let Ok(session) = Self::connect_warm_ws(&state.ws_url).await
+        {
+            state.touched_ms = now_epoch_ms();
+            let _ = write_warm_state(state_path, &state);
+            return Ok(session);
+        }
+
+        let lock_path = state_path.with_extension("lock");
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Reclaim stale startup lock older than 10s.
+        if let Ok(meta) = std::fs::metadata(&lock_path)
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| SystemTime::now().duration_since(m).ok())
+                .is_some_and(|age| age > Duration::from_secs(10))
+        {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+
+        let spawned_by_us = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .is_ok();
+        if spawned_by_us {
+            let exe = std::env::current_exe().context("cannot resolve iris binary path")?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("__warm-daemon")
+                .arg("--state-file")
+                .arg(state_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(ref c) = chrome {
+                cmd.arg("--chrome").arg(c);
+            }
+            if let Err(err) = cmd.spawn() {
+                let _ = std::fs::remove_file(&lock_path);
+                return Err(err).context("failed to spawn warm iris daemon");
+            }
+        }
+
+        let previous_pid = read_warm_state(state_path).map(|s| s.pid);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if let Some(mut state) = read_warm_state(state_path)
+                && state.chrome == wanted_chrome
+                && (!spawned_by_us || Some(state.pid) != previous_pid)
+                && let Ok(session) = Self::connect_warm_ws(&state.ws_url).await
+            {
+                state.touched_ms = now_epoch_ms();
+                let _ = write_warm_state(state_path, &state);
+                if spawned_by_us {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                return Ok(session);
+            }
+        }
+        if spawned_by_us {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        let _ = viewport;
+        bail!("timed out waiting for warm browser daemon")
     }
 
     pub async fn capture(&self, url: &str, opts: &Opts) -> Result<CapturedImage> {
@@ -639,6 +826,15 @@ impl Session {
     }
 
     pub async fn close(mut self) {
+        if self.incognito_lease {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.browser.quit_incognito_context(),
+            )
+            .await;
+            self.handler.abort();
+            return;
+        }
         let _ = tokio::time::timeout(Duration::from_secs(3), self.browser.close()).await;
         if tokio::time::timeout(Duration::from_secs(3), self.browser.wait())
             .await
@@ -647,9 +843,78 @@ impl Session {
             let _ = self.browser.kill().await;
         }
         self.handler.abort();
-        reap_profile_processes(self.profile_dir.path()).await;
-        let _ = tokio::fs::remove_dir_all(self.profile_dir.path()).await;
+        if let Some(ref profile_dir) = self.profile_dir {
+            reap_profile_processes(profile_dir.path()).await;
+            let _ = tokio::fs::remove_dir_all(profile_dir.path()).await;
+        }
     }
+}
+
+pub async fn run_warm_daemon(
+    state_path: PathBuf,
+    chrome: Option<PathBuf>,
+    idle_ttl: Duration,
+) -> Result<()> {
+    let chrome_key = canonical_chrome_key(chrome.as_deref());
+    let session = Session::launch(chrome, Viewport::desktop()).await?;
+    let my_pid = std::process::id();
+    let initial = WarmDaemonState {
+        pid: my_pid,
+        ws_url: session.websocket_address().to_owned(),
+        chrome: chrome_key,
+        touched_ms: now_epoch_ms(),
+    };
+    write_warm_state(&state_path, &initial)?;
+
+    let ttl_ms = u64::try_from(idle_ttl.as_millis()).unwrap_or(90_000);
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(2)) => {
+                if !session.is_healthy() {
+                    break;
+                }
+                let Some(state) = read_warm_state(&state_path) else {
+                    break;
+                };
+                if state.pid != my_pid || now_epoch_ms().saturating_sub(state.touched_ms) >= ttl_ms {
+                    break;
+                }
+            }
+            _ = warm_shutdown_signal() => {
+                break;
+            }
+        }
+    }
+
+    if read_warm_state(&state_path).is_some_and(|s| s.pid == my_pid) {
+        let _ = std::fs::remove_file(&state_path);
+    }
+    session.close().await;
+    Ok(())
+}
+
+pub fn default_warm_idle_ttl() -> Duration {
+    std::env::var("IRIS_WARM_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(WARM_IDLE_TTL)
+}
+
+#[cfg(unix)]
+async fn warm_shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).ok();
+    let mut int = signal(SignalKind::interrupt()).ok();
+    tokio::select! {
+        _ = async { if let Some(ref mut s) = term { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+        _ = async { if let Some(ref mut s) = int { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn warm_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Chromium helpers can outlive the browser: Helium leaves its network
@@ -1367,6 +1632,47 @@ mod tests {
 
         session.close().await;
         tokio::fs::remove_dir_all(temp).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_session_shares_browser_with_isolated_incognito_contexts() -> Result<()> {
+        let _browser_guard = crate::BROWSER_TEST_LOCK.lock().await;
+        let host = Session::launch(None, Viewport::desktop()).await?;
+        let ws = host.websocket_address().to_owned();
+
+        let viewport = Viewport {
+            width: 320,
+            height: 240,
+            scale: 1.0,
+            mobile: false,
+        };
+        let client_a = Session::connect_warm_ws(&ws).await?;
+        assert!(client_a.incognito_lease);
+        let shot_a = client_a
+            .capture(
+                "data:text/html,<script>document.cookie='k=secret';</script><h1>A</h1>",
+                &page_opts(viewport, CaptureMode::Viewport, false),
+            )
+            .await?;
+        assert_eq!((shot_a.shot.width, shot_a.shot.height), (320, 240));
+        client_a.close().await;
+        assert!(
+            host.is_healthy(),
+            "closing warm lease must keep host browser alive"
+        );
+
+        let client_b = Session::connect_warm_ws(&ws).await?;
+        let shot_b = client_b
+            .capture(
+                "data:text/html,<h1>B</h1>",
+                &page_opts(viewport, CaptureMode::Viewport, false),
+            )
+            .await?;
+        assert_eq!((shot_b.shot.width, shot_b.shot.height), (320, 240));
+        client_b.close().await;
+
+        host.close().await;
         Ok(())
     }
 

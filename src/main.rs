@@ -50,6 +50,17 @@ enum Command {
     Mcp(mcp::McpArgs),
     /// Compare saved images and optionally write a visual difference map
     Compare(CompareArgs),
+    /// Internal auto-expiring warm headless browser daemon for fast CLI captures
+    #[command(name = "__warm-daemon", hide = true)]
+    WarmDaemon(WarmDaemonArgs),
+}
+
+#[derive(Args)]
+struct WarmDaemonArgs {
+    #[arg(long)]
+    state_file: PathBuf,
+    #[arg(long)]
+    chrome: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -134,6 +145,10 @@ struct CaptureArgs {
     #[arg(long, env = "CHROME", value_name = "PATH")]
     chrome: Option<PathBuf>,
 
+    /// Launch a fresh browser process instead of reusing the 90s warm daemon
+    #[arg(long, env = "IRIS_COLD")]
+    cold: bool,
+
     /// Emit one JSON object per completed capture
     #[arg(long)]
     json: bool,
@@ -154,6 +169,14 @@ async fn main() -> Result<()> {
             )?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
+        }
+        Some(Command::WarmDaemon(args)) => {
+            capture::run_warm_daemon(
+                args.state_file,
+                args.chrome,
+                capture::default_warm_idle_ttl(),
+            )
+            .await
         }
         None => run_capture(cli.capture).await,
     }
@@ -180,7 +203,11 @@ async fn run_capture(cli: CaptureArgs) -> Result<()> {
         freeze_animations: cli.freeze_animations,
     });
 
-    let session = Arc::new(Session::launch(cli.chrome, viewport).await?);
+    let session = Arc::new(if cli.cold {
+        Session::launch(cli.chrome, viewport).await?
+    } else {
+        Session::connect_or_warm(cli.chrome, viewport).await?
+    });
 
     let mut failed = 0usize;
     let mut stream = futures::stream::iter(targets)

@@ -22,6 +22,8 @@ fn json_batch_reports_success_and_failure_on_stdout() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
         .current_dir(&temp)
+        .env("IRIS_WARM_STATE", temp.join("warm.json"))
+        .env("IRIS_WARM_TTL_SECS", "2")
         .args([
             "--selector",
             ".capture-target",
@@ -76,7 +78,81 @@ fn json_batch_reports_success_and_failure_on_stdout() {
     assert_eq!(failure["padding"], 8);
     assert!(failure["output"].as_str().unwrap().starts_with('/'));
 
-    std::fs::remove_dir_all(temp).unwrap();
+    if let Ok(raw) = std::fs::read_to_string(temp.join("warm.json"))
+        && let Ok(state) = serde_json::from_str::<Value>(&raw)
+        && let Some(pid) = state["pid"].as_u64()
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
+fn cli_warm_daemon_accelerates_repeat_captures_and_expires_cleanly() {
+    let temp = std::env::temp_dir().join(format!("iris-warm-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let warm_state = temp.join("warm.json");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/precise-capture.html")
+        .canonicalize()
+        .unwrap();
+    let url = Url::from_file_path(&fixture).unwrap();
+
+    let run_shot = |out_name: &str| -> Value {
+        let out_path = temp.join(out_name);
+        let output = Command::new(env!("CARGO_BIN_EXE_iris"))
+            .env("IRIS_WARM_STATE", &warm_state)
+            .env("IRIS_WARM_TTL_SECS", "3")
+            .args([
+                "--size",
+                "320x240",
+                "--scale",
+                "1",
+                "--json",
+                "-o",
+                out_path.to_str().unwrap(),
+                url.as_str(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let first = run_shot("first.png");
+    let state_1: Value =
+        serde_json::from_str(&std::fs::read_to_string(&warm_state).unwrap()).unwrap();
+    let daemon_pid = state_1["pid"].as_u64().unwrap();
+
+    let second = run_shot("second.png");
+    let state_2: Value =
+        serde_json::from_str(&std::fs::read_to_string(&warm_state).unwrap()).unwrap();
+    assert_eq!(state_2["pid"].as_u64().unwrap(), daemon_pid);
+    assert!(
+        second["timings"]["setup_ms"].as_u64().unwrap() < 250,
+        "warm shot setup_ms should be <250ms, got {}",
+        second["timings"]["setup_ms"]
+    );
+    assert_eq!(first["css_width"], 320);
+    assert_eq!(second["css_width"], 320);
+
+    // Wait for the 3s TTL + 2s poll loop to expire and verify the daemon removes warm.json and exits.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while warm_state.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        !warm_state.exists(),
+        "warm daemon did not clean up warm.json after TTL"
+    );
+    let _ = std::fs::remove_dir_all(temp);
 }
 
 #[test]
