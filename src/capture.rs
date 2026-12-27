@@ -15,7 +15,7 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport as ScreenshotViewport,
 };
-use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
+use chromiumoxide::cdp::browser_protocol::target::{CreateTargetParams, GetBrowserContextsParams};
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::error::CdpError;
 use chromiumoxide::page::Page;
@@ -327,6 +327,8 @@ pub struct Session {
     profile_dir: Option<ProfileDir>,
     /// True when connected to a shared warm browser via an isolated incognito context.
     incognito_lease: bool,
+    /// When connected to a warm daemon, `(state_path, daemon_pid)` so captures refresh `touched_ms` safely.
+    warm_lease: Option<(PathBuf, u32)>,
     /// Browser's real UA with "HeadlessChrome" scrubbed, so sites don't serve degraded pages.
     user_agent: Option<String>,
 }
@@ -423,6 +425,19 @@ fn write_warm_state(path: &Path, state: &WarmDaemonState) -> Result<()> {
     Ok(())
 }
 
+/// Refreshes `touched_ms` only when `path` still belongs to `expected_pid`,
+/// preventing a late client from resurrecting an expired/replaced daemon's state file.
+fn touch_warm_state_if_pid(path: &Path, expected_pid: u32) -> bool {
+    let Some(mut current) = read_warm_state(path) else {
+        return false;
+    };
+    if current.pid != expected_pid {
+        return false;
+    }
+    current.touched_ms = now_epoch_ms();
+    write_warm_state(path, &current).is_ok()
+}
+
 fn canonical_chrome_key(chrome: Option<&Path>) -> Option<String> {
     chrome
         .map(Path::to_path_buf)
@@ -470,6 +485,7 @@ impl Session {
             handler,
             profile_dir: Some(profile_dir),
             incognito_lease: false,
+            warm_lease: None,
             user_agent,
         })
     }
@@ -478,21 +494,33 @@ impl Session {
         self.browser.websocket_address()
     }
 
-    async fn connect_warm_ws(ws_url: &str) -> Result<Self> {
+    async fn connect_warm_ws(ws_url: &str, warm_lease: Option<(PathBuf, u32)>) -> Result<Self> {
         let (mut browser, handler) =
             tokio::time::timeout(Duration::from_secs(2), Browser::connect(ws_url.to_owned()))
                 .await
                 .map_err(|_| anyhow!("timed out connecting to warm browser"))??;
         let handler = spawn_handler(handler);
-        let version = tokio::time::timeout(Duration::from_secs(2), browser.version())
-            .await
-            .map_err(|_| anyhow!("timed out querying warm browser version"))??;
-        browser.start_incognito_context().await?;
+        let version = match tokio::time::timeout(Duration::from_secs(2), browser.version()).await {
+            Ok(Ok(version)) => version,
+            Ok(Err(err)) => {
+                handler.abort();
+                return Err(err.into());
+            }
+            Err(_) => {
+                handler.abort();
+                bail!("timed out querying warm browser version");
+            }
+        };
+        if let Err(err) = browser.start_incognito_context().await {
+            handler.abort();
+            return Err(err.into());
+        }
         Ok(Self {
             browser,
             handler,
             profile_dir: None,
             incognito_lease: true,
+            warm_lease,
             user_agent: Some(version.user_agent.replace("HeadlessChrome", "Chrome")),
         })
     }
@@ -515,13 +543,24 @@ impl Session {
         viewport: Viewport,
     ) -> Result<Self> {
         let wanted_chrome = canonical_chrome_key(chrome.as_deref());
-        if let Some(mut state) = read_warm_state(state_path)
+        let ttl_ms = u64::try_from(default_warm_idle_ttl().as_millis()).unwrap_or(90_000);
+        let safety_margin_ms = (ttl_ms / 10).min(5_000);
+        let existing = read_warm_state(state_path);
+        let previous_pid = existing.as_ref().map(|s| s.pid);
+        if let Some(ref state) = existing
             && state.chrome == wanted_chrome
-            && let Ok(session) = Self::connect_warm_ws(&state.ws_url).await
+            && now_epoch_ms()
+                .saturating_sub(state.touched_ms)
+                .saturating_add(safety_margin_ms)
+                < ttl_ms
+            && let Ok(session) =
+                Self::connect_warm_ws(&state.ws_url, Some((state_path.to_path_buf(), state.pid)))
+                    .await
         {
-            state.touched_ms = now_epoch_ms();
-            let _ = write_warm_state(state_path, &state);
-            return Ok(session);
+            if touch_warm_state_if_pid(state_path, state.pid) {
+                return Ok(session);
+            }
+            session.close().await;
         }
 
         let lock_path = state_path.with_extension("lock");
@@ -562,17 +601,19 @@ impl Session {
             }
         }
 
-        let previous_pid = read_warm_state(state_path).map(|s| s.pid);
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(40)).await;
-            if let Some(mut state) = read_warm_state(state_path)
+            if let Some(state) = read_warm_state(state_path)
                 && state.chrome == wanted_chrome
                 && (!spawned_by_us || Some(state.pid) != previous_pid)
-                && let Ok(session) = Self::connect_warm_ws(&state.ws_url).await
+                && let Ok(session) = Self::connect_warm_ws(
+                    &state.ws_url,
+                    Some((state_path.to_path_buf(), state.pid)),
+                )
+                .await
             {
-                state.touched_ms = now_epoch_ms();
-                let _ = write_warm_state(state_path, &state);
+                let _ = touch_warm_state_if_pid(state_path, state.pid);
                 if spawned_by_us {
                     let _ = std::fs::remove_file(&lock_path);
                 }
@@ -587,6 +628,9 @@ impl Session {
     }
 
     pub async fn capture(&self, url: &str, opts: &Opts) -> Result<CapturedImage> {
+        if let Some((ref path, pid)) = self.warm_lease {
+            let _ = touch_warm_state_if_pid(path, pid);
+        }
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + opts.timeout;
         // Background tabs can stop producing the rendered frames these captures await.
@@ -608,6 +652,9 @@ impl Session {
                 .map_err(|_| anyhow!("capture timed out after {}s", opts.timeout.as_secs()))
                 .and_then(|result| result);
         tab.close().await;
+        if let Some((ref path, pid)) = self.warm_lease {
+            let _ = touch_warm_state_if_pid(path, pid);
+        }
         result
     }
 
@@ -876,7 +923,22 @@ pub async fn run_warm_daemon(
                 let Some(state) = read_warm_state(&state_path) else {
                     break;
                 };
-                if state.pid != my_pid || now_epoch_ms().saturating_sub(state.touched_ms) >= ttl_ms {
+                if state.pid != my_pid {
+                    break;
+                }
+                let active_contexts = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    session.browser.execute(GetBrowserContextsParams::default()),
+                )
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .is_some_and(|resp| !resp.result.browser_context_ids.is_empty());
+                if active_contexts {
+                    let _ = touch_warm_state_if_pid(&state_path, my_pid);
+                    continue;
+                }
+                if now_epoch_ms().saturating_sub(state.touched_ms) >= ttl_ms {
                     break;
                 }
             }
@@ -1647,7 +1709,7 @@ mod tests {
             scale: 1.0,
             mobile: false,
         };
-        let client_a = Session::connect_warm_ws(&ws).await?;
+        let client_a = Session::connect_warm_ws(&ws, None).await?;
         assert!(client_a.incognito_lease);
         let shot_a = client_a
             .capture(
@@ -1662,7 +1724,7 @@ mod tests {
             "closing warm lease must keep host browser alive"
         );
 
-        let client_b = Session::connect_warm_ws(&ws).await?;
+        let client_b = Session::connect_warm_ws(&ws, None).await?;
         let shot_b = client_b
             .capture(
                 "data:text/html,<h1>B</h1>",
@@ -1673,6 +1735,28 @@ mod tests {
         client_b.close().await;
 
         host.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn touch_warm_state_if_pid_refuses_to_clobber_replaced_daemon() -> Result<()> {
+        let dir = ProfileDir::unique();
+        let state_path = dir.path().join("warm.json");
+        let replacement = WarmDaemonState {
+            pid: 202,
+            ws_url: "ws://127.0.0.1:9222/devtools/browser/new".into(),
+            chrome: Some("/bin/chrome".into()),
+            touched_ms: 1_000,
+        };
+        write_warm_state(&state_path, &replacement)?;
+
+        assert!(!touch_warm_state_if_pid(&state_path, 101));
+        assert_eq!(read_warm_state(&state_path).unwrap().pid, 202);
+
+        assert!(touch_warm_state_if_pid(&state_path, 202));
+        let refreshed = read_warm_state(&state_path).unwrap();
+        assert_eq!(refreshed.pid, 202);
+        assert!(refreshed.touched_ms > 1_000);
         Ok(())
     }
 
