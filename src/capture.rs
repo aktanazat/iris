@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
 use chromiumoxide::cdp::browser_protocol::emulation::{
     MediaFeature, SetDeviceMetricsOverrideParams, SetEmulatedMediaParams,
     SetUserAgentOverrideParams,
@@ -15,7 +16,9 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport as ScreenshotViewport,
 };
-use chromiumoxide::cdp::browser_protocol::target::{CreateTargetParams, GetBrowserContextsParams};
+use chromiumoxide::cdp::browser_protocol::target::{
+    CreateBrowserContextParams, CreateTargetParams, GetBrowserContextsParams,
+};
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use chromiumoxide::error::CdpError;
 use chromiumoxide::page::Page;
@@ -325,8 +328,8 @@ pub struct Session {
     // Declared after Browser so fallback field-drop cleanup happens after
     // Chromiumoxide has stopped its child process.
     profile_dir: Option<ProfileDir>,
-    /// True when connected to a shared warm browser via an isolated incognito context.
-    incognito_lease: bool,
+    /// Isolated context owned by a shared warm-browser client (`disposeOnDetach: true`).
+    incognito_context: Option<BrowserContextId>,
     /// When connected to a warm daemon, `(state_path, daemon_pid)` so captures refresh `touched_ms` safely.
     warm_lease: Option<(PathBuf, u32)>,
     /// Browser's real UA with "HeadlessChrome" scrubbed, so sites don't serve degraded pages.
@@ -484,7 +487,7 @@ impl Session {
             browser,
             handler,
             profile_dir: Some(profile_dir),
-            incognito_lease: false,
+            incognito_context: None,
             warm_lease: None,
             user_agent,
         })
@@ -495,7 +498,7 @@ impl Session {
     }
 
     async fn connect_warm_ws(ws_url: &str, warm_lease: Option<(PathBuf, u32)>) -> Result<Self> {
-        let (mut browser, handler) =
+        let (browser, handler) =
             tokio::time::timeout(Duration::from_secs(2), Browser::connect(ws_url.to_owned()))
                 .await
                 .map_err(|_| anyhow!("timed out connecting to warm browser"))??;
@@ -511,15 +514,22 @@ impl Session {
                 bail!("timed out querying warm browser version");
             }
         };
-        if let Err(err) = browser.start_incognito_context().await {
-            handler.abort();
-            return Err(err.into());
-        }
+        let ctx_params = CreateBrowserContextParams {
+            dispose_on_detach: Some(true),
+            ..Default::default()
+        };
+        let ctx_id = match browser.create_browser_context(ctx_params).await {
+            Ok(id) => id,
+            Err(err) => {
+                handler.abort();
+                return Err(err.into());
+            }
+        };
         Ok(Self {
             browser,
             handler,
             profile_dir: None,
-            incognito_lease: true,
+            incognito_context: Some(ctx_id),
             warm_lease,
             user_agent: Some(version.user_agent.replace("HeadlessChrome", "Chrome")),
         })
@@ -634,11 +644,13 @@ impl Session {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + opts.timeout;
         // Background tabs can stop producing the rendered frames these captures await.
-        let target = CreateTargetParams::builder()
+        let mut target_builder = CreateTargetParams::builder()
             .url("about:blank")
-            .new_window(true)
-            .build()
-            .map_err(|error| anyhow!(error))?;
+            .new_window(true);
+        if let Some(ref ctx_id) = self.incognito_context {
+            target_builder = target_builder.browser_context_id(ctx_id.clone());
+        }
+        let target = target_builder.build().map_err(|error| anyhow!(error))?;
         let page = tokio::time::timeout_at(deadline, self.browser.new_page(target))
             .await
             .map_err(|_| anyhow!("timed out opening a tab"))??;
@@ -873,10 +885,10 @@ impl Session {
     }
 
     pub async fn close(mut self) {
-        if self.incognito_lease {
+        if let Some(ctx_id) = self.incognito_context.take() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
-                self.browser.quit_incognito_context(),
+                self.browser.dispose_browser_context(ctx_id),
             )
             .await;
             self.handler.abort();
@@ -1710,7 +1722,7 @@ mod tests {
             mobile: false,
         };
         let client_a = Session::connect_warm_ws(&ws, None).await?;
-        assert!(client_a.incognito_lease);
+        assert!(client_a.incognito_context.is_some());
         let shot_a = client_a
             .capture(
                 "data:text/html,<script>document.cookie='k=secret';</script><h1>A</h1>",
@@ -1733,6 +1745,38 @@ mod tests {
             .await?;
         assert_eq!((shot_b.shot.width, shot_b.shot.height), (320, 240));
         client_b.close().await;
+
+        // An interrupted client dropped without calling close() must still have its
+        // isolated context disposed by Chrome (`disposeOnDetach: true`), so warm-daemon
+        // active-context polling never keeps the daemon pinned alive indefinitely.
+        let client_abrupt = Session::connect_warm_ws(&ws, None).await?;
+        let active_while_connected = host
+            .browser
+            .execute(GetBrowserContextsParams::default())
+            .await?
+            .result
+            .browser_context_ids;
+        assert_eq!(active_while_connected.len(), 1);
+        drop(client_abrupt);
+
+        let mut cleaned_on_detach = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let remaining = host
+                .browser
+                .execute(GetBrowserContextsParams::default())
+                .await?
+                .result
+                .browser_context_ids;
+            if remaining.is_empty() {
+                cleaned_on_detach = true;
+                break;
+            }
+        }
+        assert!(
+            cleaned_on_detach,
+            "abruptly dropped warm client leaked browserContextId in Chrome"
+        );
 
         host.close().await;
         Ok(())
