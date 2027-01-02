@@ -41,9 +41,9 @@ pub struct CaptureRequest {
     /// Emulate prefers-color-scheme: dark.
     #[serde(default)]
     dark: bool,
-    /// Image format. Defaults to png; a recognized output extension wins.
+    /// Image format. Defaults to webp (q=85) for compact MCP payloads; a recognized output extension wins.
     format: Option<ImageFormat>,
-    /// JPEG/WebP quality from 0 to 100. Defaults to 90.
+    /// JPEG/WebP quality from 0 to 100. Defaults to 85.
     quality: Option<u8>,
     /// Reduce image density to fit this pixel budget without changing page layout.
     max_pixels: Option<u64>,
@@ -59,6 +59,9 @@ pub struct CaptureRequest {
     scale: Option<f64>,
     /// Deadline including queue and browser startup, in seconds. Defaults to 30.
     timeout_seconds: Option<u64>,
+    /// Fail if cumulative layout shift (CLS) > 0.
+    #[serde(default)]
+    assert_zero_shift: bool,
     /// Optional image path. Relative paths resolve from the MCP server working directory.
     output: Option<PathBuf>,
 }
@@ -77,8 +80,13 @@ pub struct CompareRequest {
     after: PathBuf,
     /// Ignore channel differences up to this value (0–255). Defaults to 0.
     threshold: Option<u8>,
+    /// Enable YIQ perceptual anti-alias tolerance (ignores 1px subpixel AA halos).
+    #[serde(default)]
+    perceptual: bool,
     /// Optional PNG path for a visual difference map.
     output: Option<PathBuf>,
+    /// Optional PNG path for a side-by-side `Before | After | Diff` strip.
+    strip: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, schemars::JsonSchema)]
@@ -104,6 +112,7 @@ impl ImageFormat {
 struct PreparedCapture {
     url: url::Url,
     output: Option<PathBuf>,
+    assert_zero_shift: bool,
     opts: Opts,
 }
 
@@ -152,7 +161,7 @@ impl CaptureRequest {
         let mut format = self
             .format
             .map(ImageFormat::capture_format)
-            .unwrap_or(Format::Png);
+            .unwrap_or(Format::Webp);
         if let Some(output) = &self.output {
             let extension = output
                 .extension()
@@ -162,7 +171,7 @@ impl CaptureRequest {
                 .ok_or_else(|| anyhow!("unsupported output extension: .{extension}"))?;
         }
 
-        let quality = self.quality.unwrap_or(90);
+        let quality = self.quality.unwrap_or(85);
         if quality > 100 {
             bail!("quality must be between 0 and 100");
         }
@@ -172,6 +181,7 @@ impl CaptureRequest {
         Ok(PreparedCapture {
             url,
             output: self.output,
+            assert_zero_shift: self.assert_zero_shift,
             opts: Opts {
                 viewport,
                 mode,
@@ -214,7 +224,11 @@ impl McpState {
         if let Some(session) = session.as_ref() {
             return Ok(Arc::clone(session));
         }
-        let launched = Arc::new(Session::launch(self.chrome.clone(), Viewport::desktop()).await?);
+        let launched = Arc::new(if self.chrome.is_none() {
+            Session::connect_or_warm(None, Viewport::desktop()).await?
+        } else {
+            Session::launch(self.chrome.clone(), Viewport::desktop()).await?
+        });
         *session = Some(Arc::clone(&launched));
         Ok(launched)
     }
@@ -294,6 +308,17 @@ impl IrisServer {
             return report_error(&prepared, format!("{error:#}"));
         }
 
+        if prepared.assert_zero_shift && image.shot.page.cls > 0.0 {
+            return report_error(
+                &prepared,
+                format!(
+                    "layout shift gate failed: cls={} max_shift_px={} selectors={:?}",
+                    image.shot.page.cls,
+                    image.shot.page.max_shift_px,
+                    image.shot.page.offending_selectors,
+                ),
+            );
+        }
         let report = success_report(
             prepared.url.as_str(),
             prepared.output.as_deref(),
@@ -406,11 +431,15 @@ impl IrisServer {
         };
         let comparison = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            crate::compare::compare(
+            crate::compare::compare_with_options(
                 &request.before,
                 &request.after,
-                request.threshold.unwrap_or(0),
-                request.output.as_deref(),
+                crate::compare::CompareOptions {
+                    threshold: request.threshold.unwrap_or(0),
+                    perceptual: request.perceptual,
+                    output: request.output.as_deref(),
+                    strip: request.strip.as_deref(),
+                },
                 || context.ct.is_cancelled(),
             )
         })
@@ -546,8 +575,16 @@ mod tests {
             wait_for: None,
             scale: None,
             timeout_seconds: None,
+            assert_zero_shift: false,
             output: None,
         }
+    }
+
+    #[test]
+    fn mcp_defaults_to_webp_quality_85() {
+        let prepared = request("example.com").prepare().unwrap();
+        assert_eq!(prepared.opts.format, Format::Webp);
+        assert_eq!(prepared.opts.quality, 85);
     }
 
     #[test]

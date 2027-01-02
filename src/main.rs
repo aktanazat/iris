@@ -70,9 +70,21 @@ struct CompareArgs {
     /// Ignore per-channel differences up to this value (0–255)
     #[arg(long, default_value_t = 0)]
     threshold: u8,
+    /// Enable YIQ perceptual anti-alias tolerance (ignores 1px subpixel AA halos)
+    #[arg(long)]
+    perceptual: bool,
     /// Save a PNG difference map
     #[arg(short, long)]
     output: Option<PathBuf>,
+    /// Save a side-by-side Before | After | Diff PNG strip
+    #[arg(long, value_name = "PATH")]
+    strip: Option<PathBuf>,
+    /// Compare landmark geometry manifests from two `iris --json` report files instead of pixels
+    #[arg(long)]
+    layout: bool,
+    /// Maximum allowed landmark shift in CSS pixels for --layout (default 0)
+    #[arg(long, default_value_t = 0.0)]
+    layout_tolerance: f64,
 }
 
 #[derive(Args)]
@@ -109,9 +121,17 @@ struct CaptureArgs {
     #[arg(long, value_parser = ["png", "jpg", "jpeg", "webp"], value_name = "FMT")]
     format: Option<String>,
 
-    /// JPEG/WebP quality (0–100)
-    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(0..=100))]
-    quality: u8,
+    /// JPEG/WebP quality (0–100) [default: 90, or 85 with --agent]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    quality: Option<u8>,
+
+    /// Agent-optimized preset: WebP q=85, JSON report, and layout-shift measurement
+    #[arg(long)]
+    agent: bool,
+
+    /// Exit non-zero if cumulative layout shift (CLS) > 0
+    #[arg(long)]
+    assert_zero_shift: bool,
 
     /// Reduce image density to fit this pixel budget without changing page layout
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -160,11 +180,24 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Command::Mcp(args)) => mcp::run(args).await,
         Some(Command::Compare(args)) => {
-            let report = compare::compare(
+            if args.layout {
+                let report =
+                    compare::compare_layout(&args.before, &args.after, args.layout_tolerance)?;
+                println!("{}", serde_json::to_string(&report)?);
+                if report.layout_shifted {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            let report = compare::compare_with_options(
                 &args.before,
                 &args.after,
-                args.threshold,
-                args.output.as_deref(),
+                compare::CompareOptions {
+                    threshold: args.threshold,
+                    perceptual: args.perceptual,
+                    output: args.output.as_deref(),
+                    strip: args.strip.as_deref(),
+                },
                 || false,
             )?;
             println!("{}", serde_json::to_string(&report)?);
@@ -186,7 +219,13 @@ async fn run_capture(cli: CaptureArgs) -> Result<()> {
     let urls = collect_urls(&cli.urls)?;
     let viewport = parse_viewport(&cli.size, cli.scale)?;
     let mode = capture_mode(&cli);
-    let flag_format = cli.format.as_deref().and_then(Format::from_ext);
+    let emit_json = cli.json || cli.agent;
+    let flag_format = cli
+        .format
+        .as_deref()
+        .and_then(Format::from_ext)
+        .or(if cli.agent { Some(Format::Webp) } else { None });
+    let quality = cli.quality.unwrap_or(if cli.agent { 85 } else { 90 });
     let (targets, format) = resolve_outputs(&urls, cli.out.as_deref(), flag_format).await?;
     let jobs = cli.jobs.unwrap_or_else(|| urls.len().min(4)).max(1);
 
@@ -198,7 +237,7 @@ async fn run_capture(cli: CaptureArgs) -> Result<()> {
         wait_for: cli.wait_for,
         timeout: Duration::from_secs(cli.timeout.max(1)),
         format,
-        quality: cli.quality,
+        quality,
         max_pixels: cli.max_pixels,
         freeze_animations: cli.freeze_animations,
     });
@@ -231,7 +270,11 @@ async fn run_capture(cli: CaptureArgs) -> Result<()> {
     while let Some((url, path, result)) = stream.next().await {
         match result {
             Ok(shot) => {
-                if cli.json {
+                let shift_failed = cli.assert_zero_shift && shot.page.cls > 0.0;
+                if shift_failed {
+                    failed += 1;
+                }
+                if emit_json {
                     println!(
                         "{}",
                         serde_json::to_string(&success_report(
@@ -252,10 +295,16 @@ async fn run_capture(cli: CaptureArgs) -> Result<()> {
                         human_size(shot.bytes),
                     );
                 }
+                if shift_failed {
+                    eprintln!(
+                        "\u{2717} {url} \u{2014} layout shift gate failed: cls={} max_shift_px={} selectors={:?}",
+                        shot.page.cls, shot.page.max_shift_px, shot.page.offending_selectors,
+                    );
+                }
             }
             Err(err) => {
                 failed += 1;
-                if cli.json {
+                if emit_json {
                     println!(
                         "{}",
                         serde_json::to_string(&capture::error_report(

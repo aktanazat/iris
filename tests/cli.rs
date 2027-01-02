@@ -163,6 +163,7 @@ fn mcp_stdio_returns_an_inline_capture() {
         .unwrap();
     let url = Url::from_file_path(fixture).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .env("IRIS_NO_SHARED_HELIUM", "1")
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -233,11 +234,12 @@ fn mcp_stdio_returns_an_inline_capture() {
         .iter()
         .find(|content| content["type"] == "image")
         .unwrap();
-    assert_eq!(image["mimeType"], "image/png");
+    assert_eq!(image["mimeType"], "image/webp");
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(image["data"].as_str().unwrap())
         .unwrap();
-    assert_eq!(png_dimensions(&bytes), (141, 81));
+    let decoded = image::load_from_memory(&bytes).expect("decode inline WebP");
+    assert_eq!((decoded.width(), decoded.height()), (141, 81));
 
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -275,6 +277,7 @@ fn mcp_sigterm_closes_chrome_and_removes_its_profile() {
         .unwrap();
     let url = Url::from_file_path(fixture).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .env("IRIS_NO_SHARED_HELIUM", "1")
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -419,10 +422,68 @@ fn matching_processes(marker: &str) -> Vec<u32> {
         .collect()
 }
 
-fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
-    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-    (
-        u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
-        u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
+#[test]
+fn cli_agent_preset_outputs_webp_json_and_zero_shift_gate_enforces_cls() {
+    let temp = std::env::temp_dir().join(format!("iris-agent-cls-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let shift_page = temp.join("shift.html");
+    std::fs::write(
+        &shift_page,
+        r#"<!doctype html><html><body style="margin:0">
+          <div id="top"></div>
+          <h1 id="hero" style="margin:0;height:60px">Hero Heading</h1>
+          <script>
+            window.addEventListener('load', () => {
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                setTimeout(() => {
+                  const b = document.createElement('div');
+                  b.style.height = '180px';
+                  document.getElementById('top').appendChild(b);
+                }, 40);
+              }));
+            });
+          </script>
+        </body></html>"#,
     )
+    .unwrap();
+    let url = Url::from_file_path(&shift_page).unwrap();
+    let out = temp.join("shift.webp");
+    let output = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .env("IRIS_NO_SHARED_HELIUM", "1")
+        .args([
+            "--cold",
+            "--agent",
+            "--assert-zero-shift",
+            "--wait",
+            "300",
+            "--size",
+            "400x300",
+            "--scale",
+            "1",
+            "-o",
+            out.to_str().unwrap(),
+            url.as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected --assert-zero-shift to fail on shifting page; stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("json report on stdout");
+    assert_eq!(report["format"], "webp");
+    assert!(
+        report["cls"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected cls > 0, got {report}"
+    );
+    assert!(
+        report["max_shift_px"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected max_shift_px > 0, got {report}"
+    );
+    assert!(
+        !report["landmarks"].as_array().unwrap_or(&vec![]).is_empty(),
+        "expected landmark geometry manifest, got {report}"
+    );
+    let _ = std::fs::remove_dir_all(&temp);
 }

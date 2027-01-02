@@ -14,7 +14,8 @@ use chromiumoxide::cdp::browser_protocol::emulation::{
     SetUserAgentOverrideParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, Viewport as ScreenshotViewport,
+    AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
+    Viewport as ScreenshotViewport,
 };
 use chromiumoxide::cdp::browser_protocol::target::{
     CreateBrowserContextParams, CreateTargetParams, GetBrowserContextsParams,
@@ -169,6 +170,18 @@ pub struct Timings {
     pub total_ms: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct LandmarkRect {
+    pub selector: String,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PageInfo {
     pub final_url: String,
@@ -179,6 +192,14 @@ pub struct PageInfo {
     pub failed_images: u32,
     pub fonts_pending: bool,
     pub running_animations: u32,
+    #[serde(default)]
+    pub cls: f64,
+    #[serde(default)]
+    pub max_shift_px: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offending_selectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<LandmarkRect>,
 }
 
 #[derive(Debug)]
@@ -210,6 +231,12 @@ pub struct SuccessReport {
     format: &'static str,
     bytes: u64,
     page: PageInfo,
+    cls: f64,
+    max_shift_px: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    offending_selectors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    landmarks: Vec<LandmarkRect>,
     timings: Timings,
     warnings: Vec<String>,
 }
@@ -248,6 +275,10 @@ pub fn success_report(
         format: format.ext(),
         bytes: shot.bytes,
         page: shot.page.clone(),
+        cls: shot.page.cls,
+        max_shift_px: shot.page.max_shift_px,
+        offending_selectors: shot.page.offending_selectors.clone(),
+        landmarks: shot.page.landmarks.clone(),
         timings: shot.timings.clone(),
         warnings: shot.warnings.clone(),
     }
@@ -535,9 +566,46 @@ impl Session {
         })
     }
 
-    /// Connects to a warm headless browser daemon in an isolated incognito context,
-    /// starting the 90s auto-expiring daemon if needed, and falling back to cold launch.
+    /// Probes Browser Harness's already-running headless Helium (`DevToolsActivePort`) and attaches
+    /// an isolated `disposeOnDetach` incognito context (`0 MB` extra browser RAM, `<20 ms` connect).
+    /// Runs a fast 600 ms liveness probe so an older pre-guard bridge cleanly falls back to `__warm-daemon`.
+    pub async fn connect_shared_helium() -> Result<Self> {
+        let port_file = shared_helium_port_file()
+            .ok_or_else(|| anyhow!("cannot resolve home directory for shared Helium"))?;
+        let ws_url = parse_devtools_active_port_file(&port_file)?;
+        let session = Self::connect_warm_ws(&ws_url, None).await?;
+        let probe_ok = tokio::time::timeout(Duration::from_millis(600), async {
+            let mut tb = CreateTargetParams::builder().url("about:blank");
+            if let Some(ref ctx_id) = session.incognito_context {
+                tb = tb.browser_context_id(ctx_id.clone());
+            }
+            let target = tb.build().map_err(|e| anyhow!(e))?;
+            let page = session.browser.new_page(target).await?;
+            let val: i32 = session.eval(&page, "1 + 1".into()).await?;
+            let _ = page.close().await;
+            Ok::<bool, anyhow::Error>(val == 2)
+        })
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .unwrap_or(false);
+        if !probe_ok {
+            session.close().await;
+            bail!("shared headless Helium paused foreign incognito target; falling back");
+        }
+        Ok(session)
+    }
+
+    /// Connects to shared headless Helium CDP first (when no custom `--chrome` or `IRIS_WARM_STATE`
+    /// override is given), otherwise reuses/spawns the 90s auto-expiring warm daemon, falling back to cold launch.
     pub async fn connect_or_warm(chrome: Option<PathBuf>, viewport: Viewport) -> Result<Self> {
+        if chrome.is_none()
+            && std::env::var_os("IRIS_WARM_STATE").is_none()
+            && std::env::var_os("IRIS_NO_SHARED_HELIUM").is_none()
+            && let Ok(session) = Self::connect_shared_helium().await
+        {
+            return Ok(session);
+        }
         let Some(state_path) = default_warm_state_path() else {
             return Self::launch(chrome, viewport).await;
         };
@@ -710,6 +778,12 @@ impl Session {
             )
             .await?;
         }
+        // Inject buffered Layout Shift PerformanceObserver before navigation so 0 px shift gate captures load-time shifts.
+        let _ = page
+            .execute(AddScriptToEvaluateOnNewDocumentParams::new(
+                LAYOUT_SHIFT_OBSERVER_JS,
+            ))
+            .await;
         let mut timings = Timings {
             setup_ms: elapsed_ms(started),
             ..Timings::default()
@@ -1119,6 +1193,44 @@ fn find_chrome() -> Option<PathBuf> {
         .or_else(installed)
 }
 
+/// Path to Browser Harness's shared headless Helium `DevToolsActivePort` file.
+const SHARED_HELIUM_PORT_REL: &str = ".local/share/browser-harness/helium/profile/DevToolsActivePort";
+
+fn shared_helium_port_file() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("IRIS_SHARED_HELIUM_PORT_FILE")
+        && !override_path.is_empty()
+    {
+        return Some(PathBuf::from(override_path));
+    }
+    std::env::home_dir().map(|home| home.join(SHARED_HELIUM_PORT_REL))
+}
+
+pub fn parse_devtools_active_port(content: &str) -> Result<String> {
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let port_str = lines
+        .next()
+        .ok_or_else(|| anyhow!("DevToolsActivePort missing port"))?;
+    let ws_path = lines
+        .next()
+        .ok_or_else(|| anyhow!("DevToolsActivePort missing websocket path"))?;
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid DevToolsActivePort port: {port_str}"))?;
+    if port == 0 || !ws_path.starts_with("/devtools/browser/") {
+        bail!("malformed DevToolsActivePort endpoint: {port}:{ws_path}");
+    }
+    Ok(format!("ws://127.0.0.1:{port}{ws_path}"))
+}
+
+fn parse_devtools_active_port_file(path: &Path) -> Result<String> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    parse_devtools_active_port(&content)
+}
+
 /// Copies of Helium the browser harness keeps under a bundle id of their own.
 const AGENTS_BROWSERS: &str = ".local/share/browser-harness/helium/app";
 
@@ -1193,16 +1305,93 @@ const SCROLL_JS: &str = r#"(async () => {
   await new Promise(resolve => requestAnimationFrame(resolve));
 })()"#;
 
-const PAGE_INFO_JS: &str = r#"(() => ({
-  final_url: location.href,
-  title: document.title,
-  document_width: Math.max(document.body?.scrollWidth ?? 0, document.documentElement.scrollWidth, innerWidth),
-  document_height: Math.max(document.body?.scrollHeight ?? 0, document.documentElement.scrollHeight, innerHeight),
-  pending_images: Array.from(document.images).filter(image => !image.complete).length,
-  failed_images: Array.from(document.images).filter(image => image.complete && image.currentSrc && !image.naturalWidth).length,
-  fonts_pending: document.fonts?.status === 'loading',
-  running_animations: document.getAnimations().filter(animation => animation.playState === 'running').length,
-}))()"#;
+/// Injected before navigation to capture every non-input layout shift (CLS + max pixel shift + selectors).
+const LAYOUT_SHIFT_OBSERVER_JS: &str = r#"(() => {
+  if (window.__irisLayoutShift) return;
+  const state = { cls: 0, maxShiftPx: 0, selectors: [] };
+  window.__irisLayoutShift = state;
+  const cssSelector = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) return '#' + el.id;
+    const tid = el.getAttribute?.('data-testid');
+    if (tid) return `[data-testid="${tid}"]`;
+    const tag = el.tagName ? el.tagName.toLowerCase() : 'node';
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    return cls ? `${tag}.${cls}` : tag;
+  };
+  try {
+    const obs = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.hadRecentInput) continue;
+        state.cls += entry.value || 0;
+        for (const src of (entry.sources || [])) {
+          const prev = src.previousRect;
+          const cur = src.currentRect;
+          if (prev && cur) {
+            const dx = Math.abs((cur.x ?? cur.left ?? 0) - (prev.x ?? prev.left ?? 0));
+            const dy = Math.abs((cur.y ?? cur.top ?? 0) - (prev.y ?? prev.top ?? 0));
+            const shift = Math.max(dx, dy);
+            if (shift > state.maxShiftPx) state.maxShiftPx = shift;
+          }
+          const sel = cssSelector(src.node);
+          if (sel && !state.selectors.includes(sel) && state.selectors.length < 32) {
+            state.selectors.push(sel);
+          }
+        }
+      }
+    });
+    obs.observe({ type: 'layout-shift', buffered: true });
+  } catch {}
+})()"#;
+
+const PAGE_INFO_JS: &str = r#"(() => {
+  const ls = window.__irisLayoutShift ?? { cls: 0, maxShiftPx: 0, selectors: [] };
+  const cssSelector = (el, idx) => {
+    if (el.id) return '#' + el.id;
+    const tid = el.getAttribute('data-testid');
+    if (tid) return `[data-testid="${tid}"]`;
+    const tag = el.tagName.toLowerCase();
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    return cls ? `${tag}.${cls}` : `${tag}:nth-of-type(${idx + 1})`;
+  };
+  const landmarks = [];
+  const seen = new Set();
+  const els = document.querySelectorAll('header, nav, main, [data-testid], h1, h2, h3');
+  for (let i = 0; i < els.length && landmarks.length < 64; i++) {
+    const el = els[i];
+    if (seen.has(el)) continue;
+    seen.add(el);
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    landmarks.push({
+      selector: cssSelector(el, i),
+      tag: el.tagName.toLowerCase(),
+      text: (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60),
+      x: Math.round((r.left + window.scrollX) * 100) / 100,
+      y: Math.round((r.top + window.scrollY) * 100) / 100,
+      width: Math.round(r.width * 100) / 100,
+      height: Math.round(r.height * 100) / 100,
+    });
+  }
+  return {
+    final_url: location.href,
+    title: document.title,
+    document_width: Math.max(document.body?.scrollWidth ?? 0, document.documentElement.scrollWidth, innerWidth),
+    document_height: Math.max(document.body?.scrollHeight ?? 0, document.documentElement.scrollHeight, innerHeight),
+    pending_images: Array.from(document.images).filter(image => !image.complete).length,
+    failed_images: Array.from(document.images).filter(image => image.complete && image.currentSrc && !image.naturalWidth).length,
+    fonts_pending: document.fonts?.status === 'loading',
+    running_animations: document.getAnimations().filter(animation => animation.playState === 'running').length,
+    cls: Math.round((ls.cls || 0) * 1e6) / 1e6,
+    max_shift_px: Math.round((ls.maxShiftPx || 0) * 100) / 100,
+    offending_selectors: Array.isArray(ls.selectors) ? ls.selectors : [],
+    landmarks,
+  };
+})()"#;
 
 fn wait_for_js(selector: &str, budget_ms: u64) -> Result<String> {
     let selector = serde_json::to_string(selector)?;
@@ -1844,6 +2033,17 @@ mod tests {
             .with_context(|| format!("capture failed: {}", path.display()))?;
         image.write_to(path).await?;
         Ok(image.shot)
+    }
+
+    #[test]
+    fn parse_devtools_active_port_validates_port_and_ws_path() {
+        assert_eq!(
+            parse_devtools_active_port("51234\n/devtools/browser/abc-123\n").unwrap(),
+            "ws://127.0.0.1:51234/devtools/browser/abc-123"
+        );
+        assert!(parse_devtools_active_port("0\n/devtools/browser/abc").is_err());
+        assert!(parse_devtools_active_port("51234\n/wrong/path").is_err());
+        assert!(parse_devtools_active_port("notaport\n/devtools/browser/abc").is_err());
     }
 
     fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
